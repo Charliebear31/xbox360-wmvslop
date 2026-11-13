@@ -53,6 +53,13 @@ enum {
 	SIZE_MODE_STRETCH = 4,
 	// Word of XuiVideo's instance naming the frame buffer on screen (decomp/video3.c, FUN_927ccfe8).
 	VIDEO_BUFFER_WORD = 0xD,
+	// Video elements remembered by file name (see park): one for every video the folder can list.
+	KEPT_ELEMENTS = MAX_VIDEOS,
+	// A video not shown before is only started while the dashboard has this much memory free (see the
+	// shortcut in wmvslop_tick). Every video shown stays in memory, paused, until the dashboard rebuilds.
+	// 32 MB is a floor picked without measurements (a 1080p player is guessed at 15-20 MB); the log now
+	// records the free memory at each change, which is what a better figure should come from.
+	NEW_VIDEO_FREE_MB = 32,
 };
 
 // ---------------------------------------------------------------------------------------------------------
@@ -288,6 +295,7 @@ static struct {
 	int32_t volume_db;                // XuiVideo's Volume, -96 to 6
 	char attach[ID_CHARS];            // element ID to attach under; empty is the root
 	char hide[MAX_HIDE][ID_CHARS];    // element IDs to make transparent
+	char selected[NAME_CHARS];        // the video to show, by file name; written back by the controller shortcut
 	uint32_t hide_count;
 	bool spread;                      // move the player's threads onto the idle core
 	bool stream;                      // play files straight from the stick instead of loading them whole
@@ -456,32 +464,38 @@ static bool list_videos(Listing *listing)
 static Listing scan;
 static volatile uint32_t scan_pending;
 static uint32_t live_signature;
-static uint32_t ignored_videos;  // .wmv files in the folder beyond the one that is played
+// The video to show: its place in the listing. It is the one named by selected= in the ini if that file is in
+// the folder, else the first by name.
+static uint32_t selected_index;
 
-// Makes the scanned listing the playlist.
+// Makes the scanned listing the list of videos.
+//
+// One video plays, looping, and nothing moves on by itself: the user's decision on 2026-11-13, after
+// playlists kept ending in crashes on a friend's console ("forget 2 videos, make sure it uses 1 wmv and
+// loops"). The other .wmv files in the folder are kept in the list only so the controller shortcut can go to
+// them (asked for the same day). The automatic playlist code (lengths, follow_playlist's leave-early branch)
+// is still there but can't be reached: every element is made with Loop on.
 static void take_listing(void)
 {
 	memcpy(settings.videos, scan.videos, sizeof(settings.videos));
 	memcpy(settings.lengths_ms, scan.lengths_ms, sizeof(settings.lengths_ms));
 	memcpy(settings.margins_ms, scan.margins_ms, sizeof(settings.margins_ms));
-	// One video, looping: the user's decision on 2026-11-13, after playlists kept ending in crashes on a
-	// friend's console ("forget 2 videos, make sure it uses 1 wmv and loops"). With several .wmv files in the
-	// folder the first by name is the one played and the rest are ignored. The playlist code below it
-	// (lengths, follow_playlist's leave-early branch) is still there but can't be reached with one video.
-	settings.video_count = scan.video_count ? 1 : 0;
-	ignored_videos = scan.video_count > 1 ? scan.video_count - 1 : 0;
+	settings.video_count = scan.video_count;
 	live_signature = scan.signature;
+	selected_index = 0;
+	for (uint32_t i = 0; i < settings.video_count; i++) {
+		if (settings.selected[0] && !text_compare_nocase(settings.videos[i], settings.selected))
+			selected_index = i;
+	}
 }
 
 static void log_listing(void)
 {
 	if (!settings.video_count)
 		log_line("no .wmv file in the folder");
-	if (ignored_videos)
-		log_value("more than one .wmv in the folder; only the first by name is played. Others ignored:", ignored_videos);
 	for (uint32_t i = 0; i < settings.video_count; i++) {
 		log_take();
-		log_raw("video: ");
+		log_raw(i == selected_index ? "video (selected): " : "video: ");
 		log_raw(settings.videos[i]);
 		log_raw(", ms ");
 		log_number_raw(settings.lengths_ms[i]);
@@ -530,6 +544,8 @@ static void apply_setting(const char *key, const char *value)
 		settings.volume_db = parse_number(value);
 	} else if (!text_compare_nocase(key, "attach"))
 		text_copy(settings.attach, sizeof(settings.attach), value);
+	else if (!text_compare_nocase(key, "selected"))
+		text_copy(settings.selected, sizeof(settings.selected), value);
 	else if (!text_compare_nocase(key, "hide") && settings.hide_count < MAX_HIDE && *value)
 		text_copy(settings.hide[settings.hide_count++], ID_CHARS, value);
 }
@@ -552,6 +568,7 @@ static void read_settings(void)
 	settings.volume_set = false;
 	settings.attach[0] = 0;
 	settings.hide_count = 0;
+	settings.selected[0] = 0;
 	// Off unless asked for. 0.12/0.13 had it on, and on the user's console profiles then signed in without
 	// reaching Xbox Live (sign-in state 1, then out, then 1 again, where 0.6-0.10 logs show 2). Not proven to
 	// be the cause, but the dashboard's own choice keeps the player off hardware threads 0, 4 and 5, and
@@ -770,6 +787,12 @@ static struct {
 	uint32_t moving;           // the current file has shown a frame
 	uint32_t streaming;        // the current file was asked for through the placeholder
 	uint32_t loop_on;          // the element was made with Loop on (the player restarts the file itself)
+	uint32_t shortcut_held;    // both sticks were pressed at the last look
+	struct {
+		HXUIOBJ element;
+		char name[NAME_CHARS];
+	} kept[KEPT_ELEMENTS];     // the element made for each video, playing or parked
+	uint32_t kept_next;
 	uint64_t first_frame_time; // KeQuerySystemTime when the current file showed its first frame
 	uint32_t hide_aura;        // auto=3: keep the dashboard's background picture invisible
 	HXUIOBJ hidden_aura;       // the picture element last hidden
@@ -783,8 +806,19 @@ enum { SETUP_RETRY, SETUP_NEXT, SETUP_DONE };
 
 static const char LINK_NAME[] = "\\??\\WMVSlop:";
 
+static void keep_element(HXUIOBJ element, const char *name);
+static void forget_element(HXUIOBJ element);
+static uint32_t free_memory_mb(void);
+static bool has_kept_element(const char *name);
+
 // XamUserGetSigninState, looked up by the system thread; NULL if xam doesn't have it.
 static uint32_t (*signin_state)(uint32_t user_index);
+
+// XamInputGetState, looked up the same way; 0 from it means the controller is there and `state` is filled.
+static uint32_t (*input_state)(uint32_t user_index, uint32_t flags, INPUT_STATE *state);
+// Set by the dashboard's thread when the shortcut picks another video; the system thread then writes
+// selected=<name> into WMVSlop.ini so the choice survives a restart.
+static volatile uint32_t selection_changed;
 
 // The four controllers' sign-in states (0 none, 1 local, 2 Xbox Live) in one number.
 static uint32_t signin_mask(void)
@@ -1089,6 +1123,8 @@ static int setup_step(void)
 	default:
 		log_line("step 4: first file");
 		play(dash.current < settings.video_count ? dash.current : 0);
+		keep_element(dash.video, settings.videos[dash.current]);
+		log_value("memory free for the dashboard (MB, hex):", free_memory_mb());
 		dash.created = 1;
 		if (signin_state)
 			dash.signin = signin_mask();
@@ -1138,10 +1174,13 @@ static void follow_playlist(void)
 			// (or for this file). Stop using it and load files whole, the way that is known to work.
 			log_text_value("no picture when streamed; loading files whole from now on:", settings.videos[dash.current]);
 			stream_failed = 1;
+			// Not to be brought back: this element's player never started.
+			forget_element(dash.video);
 			rebuild_video(true);
 		} else if (still >= 1200 && settings.video_count > 1) {
 			// Twenty seconds without a first frame: a file the player can't open. Go on rather than stop here.
 			log_text_value("no picture from this file, skipping it:", settings.videos[dash.current]);
+			forget_element(dash.video);
 			dash.current = (dash.current + 1) % settings.video_count;
 			rebuild_video(true);
 		}
@@ -1232,17 +1271,96 @@ static void report_video(const char *when)
 	}
 }
 
-// Destroys the video element if it is there and starts setup again from the first step, with dash.current
-// as the file to play. Quick (after a sign-in or a changed folder, where the dashboard already took the old
-// one or the same file comes back): the steps run two frames apart. Slow (going to another video): a second
-// with nothing, then the steps half a second apart.
+// The plugin never destroys a video element itself any more.
+//
+// Every time it did so to a streamed, playing video the console died about a second later: the friend's
+// console in 0.19 (destroy 2 s before the end, crash within half a second) and the user's own in 0.24 (both
+// sticks pressed at 207.2 s, the element unlinked and destroyed, the ini saved at 207.8, no further line; the
+// next step, a second later, was only a lookup, so it is the teardown, not the new video). Setting a new File
+// on a streamed element (0.17) tears the player down the same way and ended the same way. When the dashboard
+// destroys the element itself, at every Live sign-in, nothing goes wrong.
+// So an element that is no longer wanted is parked instead: paused and made invisible, left in the tree for
+// the dashboard to destroy with its scene. Parked elements are remembered by file name, and going back to a
+// video brings its element out again instead of making another, so there is at most one per video shown.
+static void park(HXUIOBJ element)
+{
+	log_value("parked (paused and hidden), Pause ->", (uint32_t)xui_set_property(element, "Pause", PROP_BOOL, 1));
+	FUNCTION(FN_SET_OPACITY, int32_t (*)(HXUIOBJ, float))(element, 0.0f);
+}
+
+static void keep_element(HXUIOBJ element, const char *name)
+{
+	for (uint32_t i = 0; i < KEPT_ELEMENTS; i++) {
+		if (!text_compare_nocase(dash.kept[i].name, name)) {
+			dash.kept[i].element = element;
+			return;
+		}
+	}
+	const uint32_t slot = dash.kept_next++ % KEPT_ELEMENTS;
+	dash.kept[slot].element = element;
+	text_copy(dash.kept[slot].name, NAME_CHARS, name);
+}
+
+// Megabytes of memory the running title (the dashboard) can still take, from the kernel's own count.
+static uint32_t free_memory_mb(void)
+{
+	MM_QUERY_STATISTICS_RESULT statistics;
+	memset(&statistics, 0, sizeof(statistics));
+	statistics.size = sizeof(statistics);
+	if (!NT_SUCCESS(MmQueryStatistics(&statistics)))
+		return 0xFFFF;  // unknown: don't hold a change back on it
+	return statistics.title.available_pages / 256;
+}
+
+static bool has_kept_element(const char *name)
+{
+	for (uint32_t i = 0; i < KEPT_ELEMENTS; i++) {
+		if (dash.kept[i].element && !text_compare_nocase(dash.kept[i].name, name))
+			return true;
+	}
+	return false;
+}
+
+static void forget_element(HXUIOBJ element)
+{
+	for (uint32_t i = 0; i < KEPT_ELEMENTS; i++) {
+		if (dash.kept[i].element == element) {
+			dash.kept[i].element = 0;
+			dash.kept[i].name[0] = 0;
+		}
+	}
+}
+
+// Parks the video element if it is there, then shows dash.current: its parked element if there is one, or a
+// new one through the setup steps. Quick (after a sign-in or a changed folder): the steps run two frames
+// apart. Slow (going to another video): a second with nothing, then the steps half a second apart.
 static void rebuild_video(bool slow)
 {
-	if (video_alive()) {
-		FUNCTION(FN_UNLINK, int32_t (*)(HXUIOBJ))(dash.video);
-		xui_destroy_object(dash.video);
-	}
+	if (video_alive())
+		park(dash.video);
 	dash.video = 0;
+	if (dash.current < settings.video_count) {
+		for (uint32_t i = 0; i < KEPT_ELEMENTS; i++) {
+			if (!dash.kept[i].element || text_compare_nocase(dash.kept[i].name, settings.videos[dash.current]))
+				continue;
+			dash.video = dash.kept[i].element;
+			if (!video_alive()) {
+				// The dashboard destroyed it since (a sign-in).
+				dash.kept[i].element = 0;
+				dash.video = 0;
+				break;
+			}
+			log_text_value("brought back the parked element for", settings.videos[dash.current]);
+			log_value("Pause off ->", (uint32_t)xui_set_property(dash.video, "Pause", PROP_BOOL, 0));
+			FUNCTION(FN_SET_OPACITY, int32_t (*)(HXUIOBJ, float))(dash.video, 1.0f);
+			dash.created = 1;
+			dash.moving = 1;
+			dash.last_buffer = 0xFFFFFFFF;
+			dash.buffer_frame = dash.frames;
+			dash.stage = STAGE_PLAYING;
+			return;
+		}
+	}
 	dash.created = 0;
 	dash.attempts = 0;
 	dash.step = STEP_FIND;
@@ -1268,9 +1386,51 @@ void wmvslop_tick(void)
 			dash.hidden_aura = 0;
 			keep_aura_hidden(1.0f);
 		}
-		dash.current = 0;
+		dash.current = selected_index;
 		rebuild_video(false);
 		return;
+	}
+	if (dash.stage == STAGE_PLAYING && input_state && settings.video_count > 1 && dash.frames % 4 == 0) {
+		// The controller shortcut (asked for 2026-11-13): both sticks pressed in together, on any controller,
+		// goes to the next video in the folder. Only on the dashboard (this runs nowhere else), only once per
+		// press, and not until the current video has shown a frame, so a held or repeated press can't pile up
+		// changes while one is loading.
+		bool pressed = false;
+		for (uint32_t user = 0; user < 4 && !pressed; user++) {
+			INPUT_STATE state;
+			memset(&state, 0, sizeof(state));
+			const uint16_t both = INPUT_GAMEPAD_LEFT_THUMB | INPUT_GAMEPAD_RIGHT_THUMB;
+			if (input_state(user, 0, &state) == 0 && (state.gamepad.buttons & both) == both)
+				pressed = true;
+		}
+		if (pressed && !dash.shortcut_held && dash.moving) {
+			// The next video in name order - unless it has not been shown yet and memory is short. A video
+			// that has been shown is never unloaded by the plugin (see park), so each new one costs memory
+			// until the dashboard next rebuilds its background; with little left, only the ones already
+			// loaded are gone round.
+			const uint32_t free_mb = free_memory_mb();
+			uint32_t next = (dash.current + 1) % settings.video_count;
+			if (free_mb < NEW_VIDEO_FREE_MB) {
+				uint32_t tried = 0;
+				while (tried < settings.video_count && !has_kept_element(settings.videos[next])) {
+					next = (next + 1) % settings.video_count;
+					tried++;
+				}
+				log_value("little memory free (MB, hex); staying with the videos already loaded:", free_mb);
+			}
+			log_value("memory free for the dashboard before the change (MB, hex):", free_mb);
+			dash.current = next;
+			selected_index = dash.current;
+			text_copy(settings.selected, sizeof(settings.selected), settings.videos[dash.current]);
+			selection_changed = 1;
+			log_text_value("both sticks pressed: next video is", settings.selected);
+			dash.shortcut_held = pressed;
+			// The current video is parked, not destroyed (see park); then a second of nothing and the steps
+			// half a second apart for a video not shown before, or its parked element straight away.
+			rebuild_video(true);
+			return;
+		}
+		dash.shortcut_held = pressed;
 	}
 	if (dash.stage == STAGE_WAITING) {
 		if (dash.frames < settings.delay_frames || dash.frames - dash.step_frame < dash.step_gap)
@@ -1394,7 +1554,54 @@ static uint32_t image_identity;
 // XamGetCurrentTitleId, looked up once xam.xex is loaded. The plugin imports nothing from xam: DashLaunch
 // loads plugins at power-on, and a .xex that imports from a module not loaded yet can't be loaded then.
 static uint32_t (*current_title_id)(void);
-enum { XAM_GET_CURRENT_TITLE_ID_ORDINAL = 0x1CF, XAM_USER_GET_SIGNIN_STATE_ORDINAL = 0x210 };
+enum { XAM_GET_CURRENT_TITLE_ID_ORDINAL = 0x1CF, XAM_USER_GET_SIGNIN_STATE_ORDINAL = 0x210,
+	XAM_INPUT_GET_STATE_ORDINAL = 0x191 };
+
+// Writes selected=<name> into WMVSlop.ini: any earlier selected= line is dropped and the new one goes at the
+// end. The ini is also what XuiVideo "loads" for a streamed video, recognised by its size, so the size the
+// plugin expects is updated with it. No ini in the folder: nothing is written (the plugin makes no new files).
+static void save_selection(void)
+{
+	static char text[8192];
+	static char out[8192 + NAME_CHARS + 16];
+	char path[PATH_CHARS];
+	folder_path(path, sizeof(path), "WMVSlop.ini");
+	const int32_t bytes = file_read_all(path, text, sizeof(text) - 1);
+	if (bytes <= 0 || bytes >= (int32_t)sizeof(text) - 1)
+		return;
+	text[bytes] = 0;
+	uint32_t length = 0;
+	const char *line = text;
+	while (*line) {
+		const char *end = line;
+		while (*end && *end != '\n')
+			end++;
+		if (*end == '\n')
+			end++;
+		static const char KEY[] = "selected=";
+		uint32_t same = 0;
+		while (same < sizeof(KEY) - 1 && lower(line[same]) == KEY[same])
+			same++;
+		if (same < sizeof(KEY) - 1) {
+			memcpy(out + length, line, (size_t)(end - line));
+			length += (uint32_t)(end - line);
+		}
+		line = end;
+	}
+	if (length && out[length - 1] != '\n') {
+		out[length++] = '\r';
+		out[length++] = '\n';
+	}
+	out[length] = 0;
+	text_append(out, sizeof(out), "selected=");
+	text_append(out, sizeof(out), settings.selected);
+	text_append(out, sizeof(out), "\r\n");
+	length = (uint32_t)text_length(out);
+	if (file_write_at(path, out, length, 0, true)) {
+		placeholder_bytes = length;
+		log_text_value("WMVSlop.ini now has selected=", settings.selected);
+	}
+}
 
 static bool dashboard_running(uint32_t *identity)
 {
@@ -1521,14 +1728,33 @@ static bool install(void)
 	log_raw(", anchors ");
 	log_number_raw((uint32_t)resolve_anchor_count());
 	log_raw("\r\n");
-	// The list only when it is complete: a failed try is repeated, and one line each is enough.
-	for (int i = 0; i < FN_COUNT && found == FN_COUNT; i++) {
+	// The list when it is complete, and once per dashboard image when it isn't (a failed try is repeated
+	// every few seconds; one summary line each is enough after the first). A failed list also gives each
+	// function's address and length in xam and its first instruction there: someone reported "0 of 19,
+	// anchors 108" (2026-11-13), which can't come from an unknown dashboard version (that gives few anchors)
+	// and points at xam's own copies of these functions being changed in memory, e.g. hooked by another plugin.
+	static uint32_t failure_listed_for;
+	const bool list = found == FN_COUNT || failure_listed_for != image_identity;
+	if (found != FN_COUNT)
+		failure_listed_for = image_identity;
+	for (int i = 0; i < FN_COUNT && list; i++) {
+		const ResolveFunction *f = &resolve_functions[i];
 		log_raw("  ");
-		log_raw(resolve_functions[i].name);
+		log_raw(f->name);
 		log_raw(" ");
-		log_hex_raw(resolve_functions[i].dash);
+		log_hex_raw(f->dash);
 		log_raw(" how ");
-		log_number_raw(resolve_functions[i].how);
+		log_number_raw(f->how);
+		if (found != FN_COUNT) {
+			log_raw(" | ordinal ");
+			log_hex_raw(f->ordinal);
+			log_raw(" xam ");
+			log_hex_raw(f->xam);
+			log_raw(" length ");
+			log_hex_raw(f->length);
+			log_raw(" first word ");
+			log_hex_raw(f->xam && MmIsAddressValid((const void *)(uintptr_t)f->xam) ? resolve_read32(f->xam) : 0);
+		}
 		log_raw("\r\n");
 	}
 	log_give();
@@ -1560,6 +1786,7 @@ static bool install(void)
 		hook_player();
 
 	memset(&dash, 0, sizeof(dash));
+	dash.current = selected_index;
 	wmvslop_real_vdswap = (uint32_t)(uintptr_t)vdswap;
 	const uint32_t low = thunk[1] & 0xFFFF;
 	// An addi thunk adds a signed low half, so it needs the high half one up when the low half is negative.
@@ -1580,7 +1807,7 @@ static bool install(void)
 static void plugin_thread(void *context)
 {
 	(void)context;
-	log_line("WMVSlop 0.22");
+	log_line("WMVSlop 0.26");
 
 	// Storage isn't mounted when plugins load.
 	while (!find_folder())
@@ -1608,6 +1835,9 @@ static void plugin_thread(void *context)
 	void *signin = NULL;
 	if (NT_SUCCESS(XexGetProcedureAddress(xam_module, XAM_USER_GET_SIGNIN_STATE_ORDINAL, &signin)) && signin)
 		signin_state = (uint32_t (*)(uint32_t))signin;
+	void *input = NULL;
+	if (NT_SUCCESS(XexGetProcedureAddress(xam_module, XAM_INPUT_GET_STATE_ORDINAL, &input)) && input)
+		input_state = (uint32_t (*)(uint32_t, uint32_t, INPUT_STATE *))input;
 
 	enum { IDLE, HOOKED, GAVE_UP } state = IDLE;
 	uint32_t seen_ms = 0;
@@ -1618,6 +1848,10 @@ static void plugin_thread(void *context)
 		sleep_ms(500);
 		// Every four seconds, look at the folder again: videos can be added, removed or swapped (stick out
 		// and back in) without restarting the console. A changed listing is handed to the dashboard's thread.
+		if (selection_changed) {
+			selection_changed = 0;
+			save_selection();
+		}
 		scan_ms += 500;
 		if (scan_ms >= 4000 && !scan_pending) {
 			scan_ms = 0;

@@ -1,4 +1,4 @@
-WMVSlop 0.22 - video wallpaper for the Xbox 360 dashboard (DashLaunch plugin)
+WMVSlop 0.26 - video wallpaper for the Xbox 360 dashboard (DashLaunch plugin)
 ===========================================================================
 
 Plays one .wmv file from this folder on a loop behind the stock dashboard, with its sound.
@@ -9,7 +9,8 @@ How to install
 --------------
 1. Copy this whole WMVSlop folder to the root of a FAT32 USB stick:  USB:\WMVSlop\
    Keep WMVSlop.xex and WMVSlop.ini together.
-2. Put ONE .wmv video in the same folder. If there are several, the first by name is played.
+2. Put a .wmv video in the same folder. One video plays at a time, on a loop. With several in the
+   folder, press both sticks in together on the dashboard to go to the next one.
 3. In DashLaunch, set a plugin slot to  Usb:\WMVSlop\WMVSlop.xex  and save, or add under [Plugins] in
    launch.ini (use a free slot):
        plugin1 = Usb:\WMVSlop\WMVSlop.xex

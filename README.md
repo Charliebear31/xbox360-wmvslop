@@ -5,9 +5,8 @@ loop behind the stock dashboard's tiles, with its sound.
 
 ![WMVSlop playing a video behind the dashboard](media/demo.gif)
 
-The same video with sound: [media/demo.mp4](media/demo.mp4)
-
 - Plays one `.wmv` file, looping, behind the tiles on every dashboard page.
+- Press both sticks in together on the dashboard to switch to the next video in the folder.
 - Starts by itself when the console powers on.
 - Streams the video from the USB stick or hard drive, so the file can be large.
 - Works over custom themes, and comes back by itself after a sign-in to Xbox Live.
@@ -30,8 +29,8 @@ The same video with sound: [media/demo.mp4](media/demo.mp4)
 1. Download this repository (green **Code** button, **Download ZIP**) and unzip it.
 2. Copy the folder `release/WMVSlop` to the root of your USB stick, so you have `USB:\WMVSlop\` with
    `WMVSlop.xex` and `WMVSlop.ini` in it. Keep both files.
-3. Put **one** `.wmv` video in that same folder. If there are several, the first by name is played and the
-   others are ignored.
+3. Put a `.wmv` video in that same folder. One video plays at a time, on a loop. If you add several, the
+   first by name plays, and you switch between them with the controller (see below).
 4. Tell DashLaunch to load the plugin. Either set a plugin slot to `Usb:\WMVSlop\WMVSlop.xex` in
    DashLaunch's own menu and save, or add this under `[Plugins]` in `launch.ini` (use a free slot number):
 
@@ -55,6 +54,17 @@ For the hard drive, use `Hdd:\WMVSlop\` in both places. A USB stick is looked at
 
 Replace `WMVSlop.xex` (and `WMVSlop.ini` if it changed), then turn the console fully off and on. A plugin
 is loaded once at power-on; the old one stays in memory until then.
+
+## Switching videos
+
+With more than one `.wmv` in the folder, press **both sticks in at the same time** (left stick click +
+right stick click) while on the dashboard. The current video is removed and the next one, in name order,
+starts a few seconds later; after the last it goes back to the first. The plugin writes your choice into
+`WMVSlop.ini` as `selected=<file name>`, so the same video comes up after a restart. You can also write
+that line yourself.
+
+Videos never change by themselves. Try each new video on its own first: a file the console's player can't
+handle can freeze the console when it is opened.
 
 ## How to make a video that plays well
 
