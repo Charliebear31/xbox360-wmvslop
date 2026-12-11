@@ -78,6 +78,22 @@ The dashboard's own player does the decoding, in software, while the dashboard i
 - Try a new video on its own before relying on it. A file the player can't handle can freeze the console;
   pull the stick and restart if that happens.
 
+### The converter (Windows PC)
+
+`converter/WMVSlop-Convert.bat` does all of the above for you. Drag one or more videos onto it (MP4, MOV,
+MKV, AVI, WMV, anything Windows can play) and each one is saved next to the original as
+`<name> (360).wmv`: 1280x720, 30 fps, WMV9 Main video and WMA audio at 48 kHz, the same format as the
+videos WMVSlop has been tested with. It uses the encoder built into Windows, so there is nothing to install
+(Windows "N" editions need Microsoft's Media Feature Pack).
+
+Options, from a command line:
+
+```bat
+powershell -ExecutionPolicy Bypass -File WMVSlop-Convert.ps1 video.mp4 -Quality 480p -Mbps 3 -OutDir D:\WMVSlop
+```
+
+`-Quality` is `720p` (default), `1080p` or `480p`; `-Mbps` sets the bitrate (default 4).
+
 ## Settings
 
 `WMVSlop.ini` sits beside the plugin and is read once at power-on. Keep the file in the folder even if
@@ -91,6 +107,10 @@ you never change it: streaming uses it. The settings most people would touch:
 | `volume` | not set | Sound level in dB, `-96` (silent) to `6`. |
 | `width`, `height` | `1280`, `720` | Size of the video on the dashboard's 1280x720 layout. |
 | `delay` | `60` | Frames of dashboard to wait before adding the video. |
+| `strict` | `1` | Only plays videos in the format the dashboard has been seen to play (WMV9 video, WMA 9 Standard audio, up to 1080p). Others are skipped and named in the log; convert them with the converter. `0` tries every `.wmv`. |
+| `hidebg` | `1` | Stops the dashboard drawing the background the video covers anyway (its pictures, shading and animated snow), leaving more of the console for the video. |
+| `readahead` | `4` | MB of video read from the drive ahead of time (1 to 16). More smooths over moments when the drive is busy. `0` uses the player's own 1 MB. |
+| `unload` | `0` | Experimental. `1` removes a video from memory a few seconds after you switch away from it. |
 | `spread` | `0` | Experimental. Moves the player's work to another processor core. Stopped one console from connecting to Xbox Live; leave it off if you use Live. |
 
 The file itself explains the rest.
@@ -99,9 +119,13 @@ The file itself explains the rest.
 
 - **Pull the USB stick and restart.** With the plugin on the stick, nothing of it is left on the console.
 - **No video:** check the plugin loaded (DashLaunch reports failures), that the `.wmv` is in the same
-  folder as the plugin, and that the console was fully powered off and on.
+  folder as the plugin, and that the console was fully powered off and on. If the log says
+  `video SKIPPED`, the file is in a format that hasn't been tested; run it through the converter.
+- **Stick pulled while a video plays:** the video pauses and the dashboard's own background comes back;
+  put the stick back and it carries on.
 - **Sound but no picture:** set `front=1` in the ini to check the video plays at all.
-- **Stutter:** use a 1280x720, 30 fps file.
+- **Stutter, or sound drifting from the picture:** convert the video with the converter (1280x720, 30 fps).
+  A 1080p video is close to what the console can decode while drawing the dashboard.
 - `WMVSlop.log` in the folder records what the plugin did on the last start, with times, and
   `WMVSlop-previous.log` the start before that. Attach both when reporting a problem.
 - Don't pull the stick while a video is playing; turn the console off first.

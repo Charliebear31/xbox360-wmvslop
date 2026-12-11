@@ -1,4 +1,4 @@
-WMVSlop 0.26 - video wallpaper for the Xbox 360 dashboard (DashLaunch plugin)
+WMVSlop 0.31 - video wallpaper for the Xbox 360 dashboard (DashLaunch plugin)
 ===========================================================================
 
 Plays one .wmv file from this folder on a loop behind the stock dashboard, with its sound.

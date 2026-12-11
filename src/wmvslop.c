@@ -13,6 +13,7 @@
 
 #include <xsdk/kernel.h>
 
+#include "asf.h"
 #include "resolve.h"
 
 uint32_t MmIsAddressValid(const void *address);
@@ -37,8 +38,10 @@ enum {
 	VDSWAP_ORDINAL = 0x25B,
 	OBJ_CASE_INSENSITIVE = 0x40,
 	MAX_VIDEOS = 64,
-	NAME_CHARS = 64,
-	PATH_CHARS = 160,
+	// File names up to 127 characters (up to 0.30, 63: longer names were left out of the list without a
+	// word in the log), and room for the folder in front of one.
+	NAME_CHARS = 128,
+	PATH_CHARS = 256,
 	ID_CHARS = 48,
 	MAX_HIDE = 4,
 	LOG_BYTES = 0x10000,
@@ -53,6 +56,8 @@ enum {
 	SIZE_MODE_STRETCH = 4,
 	// Word of XuiVideo's instance naming the frame buffer on screen (decomp/video3.c, FUN_927ccfe8).
 	VIDEO_BUFFER_WORD = 0xD,
+	// The largest file loaded into memory whole when streaming it fails: 0.10 played a 66 MB file that way.
+	WHOLE_MAX_MB = 80,
 	// Video elements remembered by file name (see park): one for every video the folder can list.
 	KEPT_ELEMENTS = MAX_VIDEOS,
 	// A video not shown before is only started while the dashboard has this much memory free (see the
@@ -178,10 +183,42 @@ static void log_give(void)
 	__sync_lock_release(&log_lock);
 }
 
+// Bumped whenever the log is shortened, so flush_log knows to write the file again from the start.
+static volatile uint32_t log_generation;
+
+// The log is 64 KB in memory. Up to 0.29 a long session simply stopped logging when that was full, which is
+// exactly when a log is wanted (the end of a session that crashed). Now, when it is full, the start (version,
+// folder, videos, the search for the dashboard's functions) is kept, the oldest lines after it are dropped
+// down to about half, and logging goes on. Called with the log taken.
+static void log_compact(void)
+{
+	enum { KEEP_HEAD = 6144 };
+	static const char MARK[] = "[... older lines dropped here so the log stays under 64 KB ...]\r\n";
+	uint32_t head = KEEP_HEAD;
+	while (head < log_used && log_text[head - 1] != '\n')
+		head++;
+	uint32_t from = log_used - (LOG_BYTES - KEEP_HEAD) / 2;
+	while (from < log_used && log_text[from - 1] != '\n')
+		from++;
+	if (from <= head + sizeof(MARK)) {
+		// Nothing sensible to keep apart: start again.
+		log_used = 0;
+	} else {
+		memcpy(log_text + head, MARK, sizeof(MARK) - 1);
+		const uint32_t tail = log_used - from;
+		memcpy(log_text + head + sizeof(MARK) - 1, log_text + from, tail);
+		log_used = head + (uint32_t)sizeof(MARK) - 1 + tail;
+	}
+	log_generation++;
+}
+
 static void log_raw(const char *text)
 {
-	while (*text && log_used + 1 < LOG_BYTES)
+	while (*text) {
+		if (log_used + 2 >= LOG_BYTES)
+			log_compact();
 		log_text[log_used++] = *text++;
+	}
 }
 
 static void log_hex_raw(uint32_t value)
@@ -282,6 +319,7 @@ static struct {
 	char videos[MAX_VIDEOS][NAME_CHARS];
 	uint32_t lengths_ms[MAX_VIDEOS];  // each video's playing time, 0 if unknown
 	uint32_t margins_ms[MAX_VIDEOS];  // how long before its end each is left for the next
+	uint32_t size_mb[MAX_VIDEOS];     // each video's file size, MB rounded up
 	uint32_t video_count;
 	bool enabled;                     // video=0 only writes the log
 	bool dump;                        // write the dashboard's element tree to the log
@@ -298,6 +336,10 @@ static struct {
 	char selected[NAME_CHARS];        // the video to show, by file name; written back by the controller shortcut
 	uint32_t hide_count;
 	bool spread;                      // move the player's threads onto the idle core
+	bool unload;                      // experiment: destroy a parked video after a few seconds
+	bool hide_bg;                     // don't draw the dashboard background the video covers (auto=1)
+	bool strict;                      // only play video formats the dashboard has been seen to play
+	uint32_t readahead_mb;            // read ahead for a streamed video, MB; 0 = the player's own 1 MB
 	bool stream;                      // play files straight from the stick instead of loading them whole
 } settings;
 
@@ -343,67 +385,78 @@ typedef struct {
 	char videos[MAX_VIDEOS][NAME_CHARS];
 	uint32_t lengths_ms[MAX_VIDEOS];  // playing time from each file's header, 0 if it couldn't be read
 	uint32_t margins_ms[MAX_VIDEOS];  // how long before its end each file must be left
+	uint32_t size_mb[MAX_VIDEOS];     // file size from the folder listing, MB rounded up
 	uint32_t video_count;
 	uint32_t signature;
 } Listing;
 
 static void folder_path(char *path, size_t capacity, const char *name);
 
-static uint64_t little_endian_64(const uint8_t *bytes)
-{
-	uint64_t value = 0;
-	for (int i = 7; i >= 0; i--)
-		value = value << 8 | bytes[i];
-	return value;
-}
-
 // A .wmv file's playing time in milliseconds, from its ASF File Properties object: after the object's 16-byte
 // ID come its size (8), file ID (16), file size (8), creation date (8), packet count (8), then the play
 // duration in 100 ns units (8), the send duration (8) and the preroll in ms (8); the play duration includes the
 // preroll. Checked against ffprobe on the user's files by tools/asflength.py. 0 if the object isn't found
 // in the first 8 KB or the value makes no sense.
-static uint32_t video_length_ms(const char *name, uint32_t *margin_ms)
+// Reads the start of a video and fills in what src/asf.c finds there (tested on the PC by tools/asf_test.c).
+static void video_info(const char *name, AsfInfo *info)
 {
-	*margin_ms = 0;
-	static const uint8_t FILE_PROPERTIES[16] = { 0xA1, 0xDC, 0xAB, 0x8C, 0x47, 0xA9, 0xCF, 0x11,
-		0x8E, 0xE4, 0x00, 0xC0, 0x0C, 0x20, 0x53, 0x65 };
-	static uint8_t head[8192];
+	static uint8_t head[16384];
 	char path[PATH_CHARS];
 	folder_path(path, sizeof(path), name);
 	const int32_t bytes = file_read_all(path, head, sizeof(head));
-	for (int32_t at = 0; at + 104 <= bytes; at++) {
-		int same = 0;
-		while (same < 16 && head[at + same] == FILE_PROPERTIES[same])
-			same++;
-		if (same < 16)
-			continue;
-		const uint64_t play = little_endian_64(head + at + 64) / 10000;
-		const uint64_t preroll = little_endian_64(head + at + 80);
-		// Between two seconds and a day.
-		if (play <= preroll || play - preroll < 2000 || play - preroll > 86400000)
-			return 0;
-		const uint32_t length = (uint32_t)(play - preroll);
-		// How long before the end the plugin must leave the file (see follow_playlist): the time the last
-		// 2 MB take to play at the file's average rate, plus a second and a half. The player reads about
-		// 1 MB ahead of what it shows (8 buffers of 128 KB, decomp/player2.c), and it has to be let go before
-		// that reading reaches the end of the file. At least 3 s, at most half the video.
-		const uint64_t file_bytes = little_endian_64(head + at + 40);
-		uint64_t margin = file_bytes ? (uint64_t)length * 0x200000 / file_bytes + 1500 : 3000;
-		if (margin < 3000)
-			margin = 3000;
-		if (margin > length / 2)
-			margin = length / 2;
-		*margin_ms = (uint32_t)margin;
-		return length;
-	}
-	return 0;
+	asf_read_info(head, bytes > 0 ? (uint32_t)bytes : 0, info);
 }
 
-// Fills in the lengths of a listing's files. Reads 8 KB of each, so only for a listing about to be used.
+// Fills in the lengths of a listing's files and, with strict=1, takes out the ones in a format the dashboard
+// has never been seen to play. Every crash on opening a video so far (a friend's console, three times, always
+// the same file) came from one file the player choked on; WMVSlop can't tell a bad file from a good one of
+// the same kind, but it can keep to the kind that has played: WMV9 Main video, WMA 9 Standard audio, up to
+// 1080p. Reads 16 KB of each file, so only for a listing about to be used.
 static void measure_videos(Listing *listing)
 {
-	for (uint32_t i = 0; i < listing->video_count; i++)
-		listing->lengths_ms[i] = video_length_ms(listing->videos[i], &listing->margins_ms[i]);
+	uint32_t kept = 0;
+	for (uint32_t i = 0; i < listing->video_count; i++) {
+		AsfInfo info;
+		video_info(listing->videos[i], &info);
+		const char *why = "";
+		const bool good = asf_known_good(&info, &why);
+		log_take();
+		log_raw(good || !settings.strict ? "video checked: " : "video SKIPPED: ");
+		log_raw(listing->videos[i]);
+		log_raw(" | ");
+		if (info.has_video) {
+			const char fourcc[5] = { (char)(info.video_fourcc >> 24), (char)(info.video_fourcc >> 16),
+				(char)(info.video_fourcc >> 8), (char)info.video_fourcc, 0 };
+			log_raw(fourcc);
+			log_raw(" ");
+			log_number_raw(info.width);
+			log_raw("x");
+			log_number_raw(info.height);
+		} else {
+			log_raw("format not found");
+		}
+		if (info.has_audio) {
+			log_raw(", audio tag ");
+			log_hex_raw(info.audio_tag);
+		}
+		if (!good) {
+			log_raw(" | ");
+			log_raw(why);
+			log_raw(settings.strict ? " (convert it with the WMVSlop converter, or set strict=0 to try it)"
+				: " (strict=0: playing it anyway)");
+		}
+		log_raw("\r\n");
+		log_give();
+		if (!good && settings.strict)
+			continue;
+		if (kept != i)
+			text_copy(listing->videos[kept], NAME_CHARS, listing->videos[i]);
+		listing->size_mb[kept] = listing->size_mb[i];
+		listing->lengths_ms[kept] = info.length_ms;
+		listing->margins_ms[kept] = info.margin_ms;
+		kept++;
+	}
+	listing->video_count = kept;
 }
 
 // False when the folder can't be opened (the stick is out).
@@ -434,6 +487,7 @@ static bool list_videos(Listing *listing)
 			continue;
 		if (!ends_with_wmv(entry.information.file_name, length) || listing->video_count == MAX_VIDEOS)
 			continue;
+		listing->size_mb[listing->video_count] = (uint32_t)((entry.information.end_of_file + 0xFFFFF) >> 20);
 		char *name = listing->videos[listing->video_count++];
 		memcpy(name, entry.information.file_name, length);
 		name[length] = 0;
@@ -449,12 +503,15 @@ static bool list_videos(Listing *listing)
 	for (uint32_t i = 1; i < listing->video_count; i++) {
 		char moving[NAME_CHARS];
 		text_copy(moving, sizeof(moving), listing->videos[i]);
+		const uint32_t moving_mb = listing->size_mb[i];
 		uint32_t at = i;
 		while (at > 0 && text_compare_nocase(listing->videos[at - 1], moving) > 0) {
 			text_copy(listing->videos[at], NAME_CHARS, listing->videos[at - 1]);
+			listing->size_mb[at] = listing->size_mb[at - 1];
 			at--;
 		}
 		text_copy(listing->videos[at], NAME_CHARS, moving);
+		listing->size_mb[at] = moving_mb;
 	}
 	return true;
 }
@@ -463,6 +520,12 @@ static bool list_videos(Listing *listing)
 // thread, which takes it over at the top of its next frame (wmvslop_tick).
 static Listing scan;
 static volatile uint32_t scan_pending;
+static volatile uint32_t folder_missing;  // the system thread can't open the WMVSlop folder
+
+// Per video, reset with each new listing: how often streaming it gave no picture, and whether it is to be
+// loaded into memory whole instead (only ever for a file small enough, see follow_playlist).
+static uint8_t stream_tries[MAX_VIDEOS];
+static uint8_t load_whole[MAX_VIDEOS];
 static uint32_t live_signature;
 // The video to show: its place in the listing. It is the one named by selected= in the ini if that file is in
 // the folder, else the first by name.
@@ -480,6 +543,9 @@ static void take_listing(void)
 	memcpy(settings.videos, scan.videos, sizeof(settings.videos));
 	memcpy(settings.lengths_ms, scan.lengths_ms, sizeof(settings.lengths_ms));
 	memcpy(settings.margins_ms, scan.margins_ms, sizeof(settings.margins_ms));
+	memcpy(settings.size_mb, scan.size_mb, sizeof(settings.size_mb));
+	memset(stream_tries, 0, sizeof(stream_tries));
+	memset(load_whole, 0, sizeof(load_whole));
 	settings.video_count = scan.video_count;
 	live_signature = scan.signature;
 	selected_index = 0;
@@ -527,6 +593,15 @@ static void apply_setting(const char *key, const char *value)
 		settings.dump = parse_number(value) != 0;
 	else if (!text_compare_nocase(key, "front"))
 		settings.front = parse_number(value) != 0;
+	else if (!text_compare_nocase(key, "strict"))
+		settings.strict = parse_number(value) != 0;
+	else if (!text_compare_nocase(key, "hidebg"))
+		settings.hide_bg = parse_number(value) != 0;
+	else if (!text_compare_nocase(key, "readahead")) {
+		const int32_t mb = parse_number(value);
+		settings.readahead_mb = mb < 0 ? 0 : (mb > 16 ? 16 : (uint32_t)mb);
+	} else if (!text_compare_nocase(key, "unload"))
+		settings.unload = parse_number(value) != 0;
 	else if (!text_compare_nocase(key, "spread"))
 		settings.spread = parse_number(value) != 0;
 	else if (!text_compare_nocase(key, "stream"))
@@ -574,6 +649,10 @@ static void read_settings(void)
 	// be the cause, but the dashboard's own choice keeps the player off hardware threads 0, 4 and 5, and
 	// overriding that is the one thing in those versions that takes processor time from the rest of the system.
 	settings.spread = false;
+	settings.unload = false;
+	settings.hide_bg = true;
+	settings.strict = true;
+	settings.readahead_mb = 4;
 	settings.stream = true;
 
 	char path[PATH_CHARS];
@@ -788,11 +867,15 @@ static struct {
 	uint32_t streaming;        // the current file was asked for through the placeholder
 	uint32_t loop_on;          // the element was made with Loop on (the player restarts the file itself)
 	uint32_t shortcut_held;    // both sticks were pressed at the last look
+	uint32_t folder_paused;    // the video was paused because the folder went away
 	struct {
 		HXUIOBJ element;
 		char name[NAME_CHARS];
+		uint32_t parked_frame; // frame it was parked on, 0 while it is the one showing
+		uint32_t unload_logged; // unload=1: its destroy has been announced in the log
 	} kept[KEPT_ELEMENTS];     // the element made for each video, playing or parked
 	uint32_t kept_next;
+	uint32_t unload_report_frame; // unload=1: frame to log the memory on after a destroy
 	uint64_t first_frame_time; // KeQuerySystemTime when the current file showed its first frame
 	uint32_t hide_aura;        // auto=3: keep the dashboard's background picture invisible
 	HXUIOBJ hidden_aura;       // the picture element last hidden
@@ -808,6 +891,7 @@ static const char LINK_NAME[] = "\\??\\WMVSlop:";
 
 static void keep_element(HXUIOBJ element, const char *name);
 static void forget_element(HXUIOBJ element);
+static void park(HXUIOBJ element);
 static uint32_t free_memory_mb(void);
 static bool has_kept_element(const char *name);
 
@@ -848,7 +932,8 @@ static uint32_t stream_slot;
 #define stream_name (stream_names[stream_slot % 8])
 static uint32_t stream_pending;       // play() has asked for the placeholder and no player has been made yet
 static uint32_t player_hooked;        // this dashboard's player requests come through the hook
-static uint32_t stream_failed;        // streaming gave no picture on this dashboard; files are loaded whole
+static uint32_t stream_failed;        // unused since 0.31 (was: give up streaming for every file)
+static uint32_t stream_small_buffers; // the next streamed player gets the player's own read buffers
 
 // Called by wmvslop_player_hook with the dashboard's parameter block for a new player (layout: hook.S).
 void wmvslop_adjust_player(uint32_t *block)
@@ -863,10 +948,20 @@ void wmvslop_adjust_player(uint32_t *block)
 	if (block[0] != 3 || !stream_pending || !placeholder_bytes || block[9] != placeholder_bytes)
 		return;
 	stream_pending = 0;
-	// Type 1: a file name at word 8; words 9-11 zero take the player's own read buffer size and count.
+	// Type 1: a file name at word 8, the size of one read buffer at word 9 and their number at word 10; zero
+	// takes the player's own 8 buffers of 128 KB, 1 MB read ahead (decomp/player2.c). readahead=<MB> asks
+	// for more, in 256 KB buffers, so a busy drive (the dashboard loading tiles, the stick) holds up decoding
+	// less often. If the player can't have that much it makes no picture, and the 8 s fallback loads the file
+	// whole as before.
 	block[0] = 1;
 	block[8] = (uint32_t)(uintptr_t)stream_name;
-	block[9] = 0;
+	if (settings.readahead_mb && !stream_small_buffers) {
+		block[9] = 0x40000;
+		block[10] = settings.readahead_mb * 4;
+	} else {
+		block[9] = 0;
+		block[10] = 0;
+	}
 	log_text_value("player asked to stream", stream_name);
 }
 
@@ -875,7 +970,10 @@ static void play(uint32_t index)
 	// The dashboard's file names are XUI locators over Win32 drive names; WMVSlop: is the link made in setup.
 	char path[PATH_CHARS];
 	text_copy(path, sizeof(path), "file://WMVSlop:\\");
-	dash.streaming = settings.stream && player_hooked && !stream_failed && placeholder_bytes;
+	dash.streaming = settings.stream && player_hooked && placeholder_bytes && !load_whole[index];
+	// A second try at streaming a file uses the player's own read buffers, in case the bigger ones were what
+	// it couldn't have.
+	stream_small_buffers = stream_tries[index] > 0;
 	stream_pending = dash.streaming;
 	if (dash.streaming) {
 		stream_slot++;
@@ -1021,6 +1119,11 @@ static int setup_find(void)
 		log_value("its Aura image", aura_image);
 		dash.parent = background;
 		dash.after = aura_image;
+		// hidebg=1 (asked for "ways to make videos run way faster", 2026-12-11): here the video covers the
+		// whole Aura image (its background pictures, sphere, banner, vignettes and 300 animated snow
+		// figures), so drawing all of that is wasted work every frame. It is made invisible while the
+		// video shows frames and made visible again whenever there is no video.
+		dash.hide_aura = settings.hide_bg;
 	} else if (want_aura) {
 		const HXUIOBJ aura = xui_descendant(root, "AuraScene");
 		const HXUIOBJ theme = aura ? xui_descendant(aura, "Theme") : 0;
@@ -1060,7 +1163,7 @@ static int setup_create(void)
 	// the playlist stays on it: a repeating video rather than a crash.
 	if (dash.current >= settings.video_count)
 		dash.current = 0;
-	const bool will_stream = settings.stream && player_hooked && !stream_failed && placeholder_bytes;
+	const bool will_stream = settings.stream && player_hooked && placeholder_bytes && !load_whole[dash.current];
 	// One video always loops inside the player, streamed or not: that is what 0.13-0.18 did on the user's
 	// console without a reported crash, where the leave-early-and-rebuild used for playlists has crashed the
 	// friend's console in every version so far. 0.19 and 0.20 used the rebuild for one streamed video too.
@@ -1169,13 +1272,33 @@ static void follow_playlist(void)
 	}
 	const uint32_t still = dash.frames - dash.buffer_frame;
 	if (!dash.moving) {
-		if (dash.streaming && still >= 480) {
-			// Eight seconds and no first frame from a streamed file: streaming doesn't work on this dashboard
-			// (or for this file). Stop using it and load files whole, the way that is known to work.
-			log_text_value("no picture when streamed; loading files whole from now on:", settings.videos[dash.current]);
-			stream_failed = 1;
+		if (dash.streaming && still >= 720) {
+			// Twelve seconds and no first frame from a streamed file. Up to 0.30 this gave up streaming for
+			// every file and loaded them all into memory whole - and a big file doesn't fit, so big videos
+			// never came back. Now, for this file only: try streaming once more with the player's own read
+			// buffers; then load it whole if it is small enough; a big one is left alone and the log says so.
+			const uint32_t i = dash.current;
+			stream_tries[i]++;
+			log_text_value("no picture after 12 s of streaming:", settings.videos[i]);
+			log_value("its size (MB, hex):", settings.size_mb[i]);
 			// Not to be brought back: this element's player never started.
 			forget_element(dash.video);
+			if (stream_tries[i] == 1 && settings.readahead_mb) {
+				log_line("trying it once more with the player's own 1 MB read-ahead");
+			} else if (settings.size_mb[i] && settings.size_mb[i] <= WHOLE_MAX_MB) {
+				load_whole[i] = 1;
+				log_line("loading it whole into memory instead");
+			} else {
+				log_line("too big to load whole; it is left out (convert it, or check the file plays on a PC)");
+				if (settings.video_count > 1) {
+					dash.current = (dash.current + 1) % settings.video_count;
+				} else {
+					park(dash.video);
+					dash.video = 0;
+					dash.stage = STAGE_FAILED;
+					return;
+				}
+			}
 			rebuild_video(true);
 		} else if (still >= 1200 && settings.video_count > 1) {
 			// Twenty seconds without a first frame: a file the player can't open. Go on rather than stop here.
@@ -1285,6 +1408,10 @@ static void report_video(const char *when)
 static void park(HXUIOBJ element)
 {
 	log_value("parked (paused and hidden), Pause ->", (uint32_t)xui_set_property(element, "Pause", PROP_BOOL, 1));
+	for (uint32_t i = 0; i < KEPT_ELEMENTS; i++) {
+		if (dash.kept[i].element == element)
+			dash.kept[i].parked_frame = dash.frames ? dash.frames : 1;
+	}
 	FUNCTION(FN_SET_OPACITY, int32_t (*)(HXUIOBJ, float))(element, 0.0f);
 }
 
@@ -1297,6 +1424,7 @@ static void keep_element(HXUIOBJ element, const char *name)
 		}
 	}
 	const uint32_t slot = dash.kept_next++ % KEPT_ELEMENTS;
+	dash.kept[slot].parked_frame = 0;
 	dash.kept[slot].element = element;
 	text_copy(dash.kept[slot].name, NAME_CHARS, name);
 }
@@ -1338,6 +1466,11 @@ static void rebuild_video(bool slow)
 {
 	if (video_alive())
 		park(dash.video);
+	// hidebg with auto=1: show the dashboard's own background while the next video gets going.
+	if (dash.hide_aura && settings.auto_place != 3 && dash.root) {
+		dash.hidden_aura = 0;
+		keep_aura_hidden(1.0f);
+	}
 	dash.video = 0;
 	if (dash.current < settings.video_count) {
 		for (uint32_t i = 0; i < KEPT_ELEMENTS; i++) {
@@ -1350,6 +1483,7 @@ static void rebuild_video(bool slow)
 				dash.video = 0;
 				break;
 			}
+			dash.kept[i].parked_frame = 0;
 			log_text_value("brought back the parked element for", settings.videos[dash.current]);
 			log_value("Pause off ->", (uint32_t)xui_set_property(dash.video, "Pause", PROP_BOOL, 0));
 			FUNCTION(FN_SET_OPACITY, int32_t (*)(HXUIOBJ, float))(dash.video, 1.0f);
@@ -1370,17 +1504,78 @@ static void rebuild_video(bool slow)
 	dash.stage = STAGE_WAITING;
 }
 
+// unload=1 (an experiment, off by default; asked for on 2026-11-13: "only one video stays in memory").
+//
+// Destroying a video element is what crashed consoles - but each time it was the element that was playing,
+// its player decoding and reading the file, destroyed inside the frame that had just drawn it. A parked
+// element is different in every one of those ways: paused, not drawn, its player idle. So with unload=1 a
+// parked element is destroyed once it has been parked for three seconds and another video is showing its
+// frames. Whether that is safe is exactly what the setting is there to find out: the line below reaches the
+// log before the destroy, and the memory figure after it shows whether anything was given back.
+static void unload_one_parked(void)
+{
+	for (uint32_t i = 0; i < KEPT_ELEMENTS; i++) {
+		const HXUIOBJ element = dash.kept[i].element;
+		if (!element || element == dash.video || !dash.kept[i].parked_frame
+			|| dash.frames - dash.kept[i].parked_frame < 180)
+			continue;
+		const HXUIOBJ showing = dash.video;
+		dash.video = element;
+		const bool alive = video_alive();
+		dash.video = showing;
+		if (alive) {
+			if (!dash.kept[i].unload_logged) {
+				// First pass: only the announcement, so it is on disk before anything is destroyed.
+				dash.kept[i].unload_logged = 1;
+				log_text_value("unload=1: about to destroy the parked element for", dash.kept[i].name);
+				log_value("memory free before (MB, hex):", free_memory_mb());
+				return;
+			}
+			const int32_t unlinked = FUNCTION(FN_UNLINK, int32_t (*)(HXUIOBJ))(element);
+			const int32_t destroyed = xui_destroy_object(element);
+			log_value("unlink ->", (uint32_t)unlinked);
+			log_value("destroy ->", (uint32_t)destroyed);
+			dash.unload_report_frame = dash.frames + 180;
+		}
+		dash.kept[i].element = 0;
+		dash.kept[i].name[0] = 0;
+		dash.kept[i].parked_frame = 0;
+		dash.kept[i].unload_logged = 0;
+		return;
+	}
+	if (dash.unload_report_frame && dash.frames >= dash.unload_report_frame) {
+		dash.unload_report_frame = 0;
+		log_value("three seconds after the unload, still running; memory free (MB, hex):", free_memory_mb());
+	}
+}
+
 // Called by the hook once per presented dashboard frame.
 void wmvslop_tick(void)
 {
 	if (!dash.armed)
 		return;
 	dash.frames++;
+	if (folder_missing) {
+		// The stick was pulled (see plugin_thread). Pause the video once - parking it, the one way of stopping
+		// a video that has never crashed a console - show the dashboard's own background, and do nothing else
+		// until the folder is back: no setup, no watchdog, no shortcut.
+		if (!dash.folder_paused && dash.video && video_alive()) {
+			park(dash.video);
+			if (dash.hide_aura && settings.auto_place != 3 && dash.root) {
+				dash.hidden_aura = 0;
+				keep_aura_hidden(1.0f);
+			}
+			log_line("video paused while the folder is gone");
+		}
+		dash.folder_paused = 1;
+		return;
+	}
 	if (scan_pending) {
-		// The folder's videos changed. Take the new list and start over with it: the element is made again
-		// because whether it loops depends on how many files there are.
+		// The folder's videos changed (or the folder came back). Take the new list and start over with it:
+		// the video for the selected file is brought back if it was parked, or made again.
 		take_listing();
 		scan_pending = 0;
+		dash.folder_paused = 0;
 		log_listing();
 		if (dash.hide_aura && dash.root) {
 			dash.hidden_aura = 0;
@@ -1475,7 +1670,11 @@ void wmvslop_tick(void)
 			// it by this point. 0.6 also destroyed and rebuilt it here, which restarted the clip a second time.
 			report_video("5 s after the sign-in change");
 		}
-		if (dash.hide_aura && dash.frames % 10 == 5)
+		if (settings.unload && dash.moving && dash.frames % 30 == 15)
+			unload_one_parked();
+		// auto=3 needs the background hidden from the start (the video is behind it); with auto=1 it is hidden
+		// only once the video has a frame to show, so there is never a black screen in between.
+		if (dash.hide_aura && dash.frames % 10 == 5 && (dash.moving || settings.auto_place == 3))
 			keep_aura_hidden(0.0f);
 		if (dash.frames % 10 == 0 && !video_alive()) {
 			// Nothing to show behind it now: let the dashboard's own background be seen until the video is back.
@@ -1494,8 +1693,28 @@ void wmvslop_tick(void)
 // ---------------------------------------------------------------------------------------------------------
 // Resolver's memory access.
 
+// The matcher reads the dashboard's image from the system thread. When the dashboard comes back after a game,
+// its image is put in place a piece at a time while the plugin is already looking at it (at power-on the
+// first look found 0 of 19 functions with 1 anchor: pages still empty), and a page that isn't mapped yet
+// stops the console when read. The user reported exactly that: "after leaving a game and returning home it'll
+// crash the Xbox" (2026-11-16, no log). So no page is read before the kernel says it is there; an unreadable
+// word reads as 0, which matches nothing, and the look is simply repeated later. The last good page is
+// remembered to keep this cheap; `resolve_page_cache_reset` forgets it at the start of every look.
+static uint32_t good_page = 1;
+
+static void resolve_page_cache_reset(void)
+{
+	good_page = 1;
+}
+
 uint32_t resolve_read32(uint32_t address)
 {
+	const uint32_t page = address & 0xFFFFF000;
+	if (page != good_page) {
+		if (!MmIsAddressValid((const void *)(uintptr_t)address))
+			return 0;
+		good_page = page;
+	}
 	return *(const volatile uint32_t *)(uintptr_t)address;
 }
 
@@ -1517,6 +1736,36 @@ uint32_t resolve_xam_export(uint32_t ordinal)
 // ---------------------------------------------------------------------------------------------------------
 // The system thread.
 
+// Whether every 4 KB page of the dashboard's code sections and its .pdata is mapped; `missing` counts the
+// pages that aren't. Only those are read before the hook goes in.
+static bool code_pages_ready(uint32_t *missing)
+{
+	*missing = 0;
+	ResolveImage image;
+	resolve_page_cache_reset();
+	if (resolve_open_image(DASH_BASE, &image)) {
+		*missing = 1;
+		return false;
+	}
+	for (uint32_t s = 0; s < image.section_count; s++) {
+		const uint32_t section = image.sections + s * 40;
+		// PE fields are little-endian; name, then virtual size at +8, address at +12, flags at +36.
+		const uint32_t flags = __builtin_bswap32(resolve_read32(section + 36));
+		const bool pdata = resolve_read32(section) == 0x2E706461 && resolve_read32(section + 4) == 0x74610000;
+		if (!(flags & 0x20000000) && !pdata)
+			continue;
+		const uint32_t size = __builtin_bswap32(resolve_read32(section + 8));
+		const uint32_t start = DASH_BASE + __builtin_bswap32(resolve_read32(section + 12));
+		if (size > 0x2000000)
+			continue;
+		for (uint32_t page = start & 0xFFFFF000; page < start + size; page += 0x1000) {
+			if (!MmIsAddressValid((const void *)(uintptr_t)page))
+				(*missing)++;
+		}
+	}
+	return *missing == 0;
+}
+
 // The dashboard's thunk for an import: lis r11 ; ori r11, r11 or addi r11, r11 ; mtctr r11 ; bctr.
 static uint32_t *find_thunk(const ResolveImage *image, uint32_t target, bool *add_form)
 {
@@ -1528,20 +1777,23 @@ static uint32_t *find_thunk(const ResolveImage *image, uint32_t target, bool *ad
 			continue;
 		const uint32_t size = __builtin_bswap32(section[2]);
 		uint32_t *words = (uint32_t *)(uintptr_t)(image->base + __builtin_bswap32(section[3]));
+		// Through resolve_read32, so an unmapped page reads as 0 instead of stopping the console.
+#define WORD(n) resolve_read32((uint32_t)(uintptr_t)&words[n])
 		for (uint32_t i = 0; i + 4 <= size / 4; i++) {
-			if (words[i + 2] != 0x7D6903A6 || words[i + 3] != 0x4E800420 || (words[i] & 0xFFFF0000) != 0x3D600000)
+			if (WORD(i + 2) != 0x7D6903A6 || WORD(i + 3) != 0x4E800420 || (WORD(i) & 0xFFFF0000) != 0x3D600000)
 				continue;
-			const uint32_t high = words[i] & 0xFFFF;
-			const uint32_t low = words[i + 1] & 0xFFFF;
-			if ((words[i + 1] & 0xFFFF0000) == 0x616B0000 && (high << 16 | low) == target) {
+			const uint32_t high = WORD(i) & 0xFFFF;
+			const uint32_t low = WORD(i + 1) & 0xFFFF;
+			if ((WORD(i + 1) & 0xFFFF0000) == 0x616B0000 && (high << 16 | low) == target) {
 				*add_form = false;
 				return &words[i];
 			}
-			if ((words[i + 1] & 0xFFFF0000) == 0x396B0000 && (high << 16) + (uint32_t)(int16_t)low == target) {
+			if ((WORD(i + 1) & 0xFFFF0000) == 0x396B0000 && (high << 16) + (uint32_t)(int16_t)low == target) {
 				*add_form = true;
 				return &words[i];
 			}
 		}
+#undef WORD
 	}
 	return NULL;
 }
@@ -1632,9 +1884,16 @@ static void flush_log(void)
 	// The bare lock: log_take would add a time stamp, which is itself new text. 0.14 did that here, so every
 	// half second the log "changed" and the whole file was truncated and rewritten; turning the console off
 	// then left it empty (the user's 0.14 log was 0 bytes).
+	static uint32_t written_generation;
 	log_lock_only();
 	const uint32_t used = log_used;
+	const uint32_t generation = log_generation;
 	log_give();
+	if (generation != written_generation) {
+		// The log was shortened (log_compact): what is on disk no longer matches, write it all again.
+		log_written = 0;
+		written_generation = generation;
+	}
 	if (used == log_written)
 		return;
 	// The first write of a start replaces the old log. Later ones add the new text at its place, and never
@@ -1655,8 +1914,9 @@ static void flush_log(void)
 	const uint64_t offset = from;
 	const NTSTATUS status = NtWriteFile(handle, 0, NULL, NULL, &written, log_text + from, used - from, &offset);
 	NtClose(handle);
+	// If the log was shortened while it was being written, the next flush writes it all again.
 	if (NT_SUCCESS(status))
-		log_written = used;
+		log_written = log_generation == written_generation ? used : 0;
 }
 
 // There is no guard file any more (0.1-0.3 wrote WMVSlop.guard and turned the plugin off when a start looked
@@ -1719,6 +1979,7 @@ static void hook_player(void)
 static bool install(void)
 {
 	flush_log();
+	resolve_page_cache_reset();
 	const int found = resolve_all(DASH_BASE);
 	log_take();
 	log_raw("functions found: ");
@@ -1807,7 +2068,7 @@ static bool install(void)
 static void plugin_thread(void *context)
 {
 	(void)context;
-	log_line("WMVSlop 0.26");
+	log_line("WMVSlop 0.31");
 
 	// Storage isn't mounted when plugins load.
 	while (!find_folder())
@@ -1843,17 +2104,46 @@ static void plugin_thread(void *context)
 	uint32_t seen_ms = 0;
 	uint32_t retries = 0;
 	uint32_t retry_ms = 0;
+	bool wait_logged = false;
 	uint32_t scan_ms = 0;
+	uint32_t save_wait_ms = 0;
 	for (;;) {
 		sleep_ms(500);
 		// Every four seconds, look at the folder again: videos can be added, removed or swapped (stick out
 		// and back in) without restarting the console. A changed listing is handed to the dashboard's thread.
+		// The chosen video is written to the ini 3 s after the last press, not on every press: someone going
+		// through the videos quickly would otherwise rewrite the file several times a second.
 		if (selection_changed) {
 			selection_changed = 0;
-			save_selection();
+			save_wait_ms = 3000;
+		}
+		if (save_wait_ms) {
+			save_wait_ms = save_wait_ms > 500 ? save_wait_ms - 500 : 0;
+			if (!save_wait_ms)
+				save_selection();
+		}
+		// Twice a second: is the folder still there? A streamed video is read from it as it plays, so when the
+		// stick is pulled the video is paused at once (by the dashboard's thread, see wmvslop_tick) instead of
+		// left asking a missing drive for more; when the folder is back, the video picks up again.
+		{
+			HANDLE handle;
+			const bool present = NT_SUCCESS(file_open(&handle, settings.folder, GENERIC_READ, FILE_OPEN, true));
+			if (present)
+				NtClose(handle);
+			if (!present && !folder_missing) {
+				folder_missing = 1;
+				log_line("the WMVSlop folder is gone (stick pulled?); pausing the video");
+			} else if (present && folder_missing) {
+				log_line("the WMVSlop folder is back; picking the video up again");
+				if (!scan_pending && list_videos(&scan)) {
+					measure_videos(&scan);
+					scan_pending = 1;
+				}
+				folder_missing = 0;
+			}
 		}
 		scan_ms += 500;
-		if (scan_ms >= 4000 && !scan_pending) {
+		if (scan_ms >= 4000 && !scan_pending && !folder_missing) {
 			scan_ms = 0;
 			if (list_videos(&scan) && scan.signature != live_signature) {
 				measure_videos(&scan);
@@ -1872,20 +2162,35 @@ static void plugin_thread(void *context)
 			// The dashboard's image went with it, hook included.
 			if (state != IDLE) {
 				dash.armed = 0;
-				log_line("dashboard closed");
+				log_value("dashboard closed; title now running", current_title_id());
 				installed_thunk = NULL;
 			}
 			state = IDLE;
 			seen_ms = 0;
+			wait_logged = false;
 			flush_log();
 			continue;
 		}
 		if (state == IDLE) {
 			// Let it finish loading before reading its code.
 			seen_ms += 500;
-			// Two seconds, as in 0.15, the last version with no reported trouble (0.16/0.17 waited one).
-			if (seen_ms >= 2000) {
+			// At least three seconds, and every page of its code and function table mapped. After a game the
+			// dashboard is put back a piece at a time; reading it too early is the suspect in the crash on
+			// returning from a game. After a minute without all pages, go ahead anyway: reads are guarded.
+			if (seen_ms < 3000)
+				continue;
+			uint32_t missing = 0;
+			if (!code_pages_ready(&missing) && seen_ms < 60000) {
+				if (!wait_logged) {
+					wait_logged = true;
+					log_value("dashboard image not all in memory yet; waiting. pages missing:", missing);
+				}
+				flush_log();
+				continue;
+			}
+			{
 				log_value("dashboard running, image identity", identity);
+				log_value("waited for it (ms, hex):", seen_ms);
 				image_identity = identity;
 				state = install() ? HOOKED : GAVE_UP;
 				retries = 0;
